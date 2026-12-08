@@ -56,6 +56,10 @@
         <button class="filter-chip" data-filter="watched" aria-pressed="false">Watched</button>
         <button class="filter-chip available-chip" data-filter="available" aria-pressed="false"><span class="live-dot"></span>Available now</button>
       </div>
+      <div class="bulk-entry"><button class="share-updates-btn" id="shareUpdatesBtn" title="Share all or selected movie updates">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.7 10.7 6.5-4M8.7 13.3l6.5 4"/></svg>
+        <span>Share Watchlist Updates</span><small>Selected or all movies</small>
+      </button></div>
       <div class="list-heading"><span id="listContext">All 28 films</span><span class="order-hint" id="orderHint">Drag <span aria-hidden="true">⠿</span> to rank</span></div>
     </section>
 
@@ -69,5 +73,6 @@
   </div>
   <div id="toast" role="status" aria-live="polite" class="toast" hidden></div>
   <input type="file" id="backupFile" accept=".json,application/json" hidden>
+  <input type="file" id="bulkImportFile" accept=".json,application/json" hidden>
 </body>
 </html>

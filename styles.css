@@ -62,3 +62,45 @@ h1 em{font-weight:400;color:var(--gold);font-style:normal}
 .import-before,.import-after{font-size:12px;line-height:1.5}
 .import-before{color:#aeb8c6}
 .import-after{color:#82e0b8;font-weight:650}
+
+/* Version 4: bulk share, compressed-link preview, and selective import */
+.bulk-entry{margin-top:13px}
+.share-updates-btn{width:100%;border:1px solid #776244;background:#282536;color:#e8c78b;border-radius:11px;min-height:45px;display:flex;align-items:center;justify-content:center;gap:9px;padding:9px 12px;font-size:12px;font-weight:800}
+.share-updates-btn:hover{border-color:#e2bb75;background:#333041}
+.share-updates-btn svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.share-updates-btn small{color:#ac9c82;font-size:10px;font-weight:500;margin-left:3px}
+.bulk-intro{font-size:12.5px;color:#b8becd;line-height:1.55;margin:0 0 15px}
+.bulk-modes{display:flex;flex-direction:column;gap:9px;margin-bottom:14px}
+.bulk-mode{display:flex;gap:11px;align-items:flex-start;border:1px solid #3e4858;border-radius:12px;background:#161d2c;padding:13px 12px;cursor:pointer}
+.bulk-mode:has(input:checked){border-color:#b69765;background:#302b2d}
+.bulk-mode input,.bulk-pick input,.bulk-candidate-header input{accent-color:#d9b876;width:18px;height:18px;flex:none;margin:2px 0 0}
+.bulk-mode span{display:flex;flex-direction:column;gap:3px}
+.bulk-mode strong{font-size:13px;color:#f2eee8}.bulk-mode small{font-size:11px;color:#a7abb8;line-height:1.4}
+.bulk-picker-bar{display:flex;align-items:center;justify-content:space-between;gap:9px;font-size:12px;color:#d6d8e1;margin:8px 0}
+.bulk-picker-bar .text-button{text-decoration:none;padding:3px}
+.bulk-picker{border:1px solid #394353;background:#121827;border-radius:12px;padding:5px 12px;max-height:min(42vh,300px);overflow-y:auto}
+.bulk-pick{display:flex;align-items:center;gap:10px;border-bottom:1px solid #2c3545;padding:10px 2px;font-size:12px;cursor:pointer}
+.bulk-pick:last-child{border-bottom:0}.bulk-pick span{flex:1;min-width:0}.bulk-pick small{color:#8995a6}
+.bulk-summary{border:1px solid #76613e;background:#2d2930;border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:3px;margin-bottom:12px}
+.bulk-summary strong{color:#f6d99e;font-size:19px}.bulk-summary span{color:#a9b2bf;font-size:12px}
+.bulk-share-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.bulk-share-actions button{flex:1;min-width:110px}
+.bulk-url{font-size:11px;word-break:break-all;overflow-wrap:anywhere}
+.bulk-import-metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:15px 0}
+.bulk-import-metrics>div{border:1px solid #3b4658;background:#171f2e;border-radius:12px;text-align:center;padding:11px 4px}
+.bulk-import-metrics strong{font-size:23px;color:#f4e6ce;display:block}.bulk-import-metrics span{font-size:10px;color:#9ca7b9}
+.bulk-section-title{font-size:12px;color:#d9bb87;letter-spacing:.07em;text-transform:uppercase;margin:18px 0 8px}
+.bulk-review-list{display:flex;flex-direction:column;gap:8px;max-height:46vh;overflow-y:auto;padding-right:2px}
+.bulk-candidate{border:1px solid #394454;border-radius:11px;background:#151c2b;overflow:hidden}
+.bulk-candidate-header{display:flex;align-items:center;gap:9px;padding:11px;cursor:pointer}
+.bulk-candidate-header>span:nth-of-type(1){flex:1;display:flex;flex-direction:column;gap:2px;min-width:0}
+.bulk-candidate-header strong{font-size:13px;color:#f3f0ec}.bulk-candidate-header small{font-size:10px;color:#9da8b7}
+.bulk-type{font-size:9px;letter-spacing:.04em;font-weight:800;border-radius:5px;padding:4px 6px;background:#243d39;color:#7fe0af}
+.bulk-type.new{color:#e5ca91;background:#483a2b}
+.bulk-details{margin:0 10px 8px;padding:0 6px 5px;border-top:1px solid #323c4b}
+.bulk-details summary,.bulk-unchanged summary{color:#c5b48e;font-size:11px;cursor:pointer;padding:10px 0}
+.bulk-details .import-change{padding:8px 0}
+.bulk-unchanged{border:1px solid #384254;border-radius:10px;margin:13px 0;padding:0 12px}
+.bulk-unchanged p{color:#a5afbe;font-size:11px;line-height:1.6}
+.bulk-preserve{font-size:11px;color:#8ccfb3;line-height:1.5;margin:16px 0 0}
+#bulkPicker[hidden]{display:none}
+@media(max-width:430px){.share-updates-btn small{display:none}.bulk-share-actions button{min-width:120px}.bulk-import-metrics strong{font-size:21px}}

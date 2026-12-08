@@ -12,6 +12,8 @@ let editCategories = null;
 let drag = null;
 let pendingBackup = null;
 let pendingFilmImport = null;
+let pendingBulkImport = null;
+let readyBulkShare = null;
 let beforeInstall = null;
 
 const ICONS = {
@@ -35,7 +37,7 @@ function defaultState() {
   const all = movies.map(m => m.id);
   const rankings = {all};
   for (const c of categories) rankings[c.id] = all.filter(id => movies.find(m => m.id === id).nominations[c.id] !== undefined);
-  return {version:1, movies, categories, rankings, preferences:{category:'all', filter:'all', showSynopsis:true}};
+  return {version:1, movies, categories, rankings, lastBulkAppliedAt:null, preferences:{category:'all', filter:'all', showSynopsis:true}};
 }
 function normalizeMovie(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || typeof raw.title !== 'string') throw Error('Invalid movie record.');
@@ -73,7 +75,9 @@ function restoreState(raw) {
   if (new Set(movies.map(m=>m.id)).size !== movies.length) throw Error('Duplicate movie IDs.');
   for (const movie of movies) for (const id of Object.keys(movie.nominations)) if (!categories.some(c=>c.id===id)) delete movie.nominations[id];
   const preferences = raw.preferences && typeof raw.preferences === 'object' ? raw.preferences : {};
-  const state = {version:1,movies,categories,rankings:raw.rankings && typeof raw.rankings==='object'?raw.rankings:{},preferences:{
+  const state = {version:1,movies,categories,rankings:raw.rankings && typeof raw.rankings==='object'?raw.rankings:{},
+    lastBulkAppliedAt:typeof raw.lastBulkAppliedAt==='string' && !Number.isNaN(Date.parse(raw.lastBulkAppliedAt)) ? raw.lastBulkAppliedAt : null,
+    preferences:{
     category:preferences.category==='all'||categories.some(c=>c.id===preferences.category)?preferences.category:'all',
     filter:FILTERS.has(preferences.filter)?preferences.filter:'all',
     showSynopsis:preferences.showSynopsis !== false
@@ -177,7 +181,7 @@ function showModal(contents,focusSelector){
   requestAnimationFrame(()=>{($modal.querySelector(focusSelector||'button, input, select, textarea')||$modal).focus();});
 }
 function closeModal(){
-  $overlay.hidden=true;$modal.innerHTML='';document.body.style.overflow='';editCategories=null;pendingBackup=null;pendingFilmImport=null;
+  $overlay.hidden=true;$modal.innerHTML='';document.body.style.overflow='';editCategories=null;pendingBackup=null;pendingFilmImport=null;pendingBulkImport=null;readyBulkShare=null;
 }
 function modalHead(title){return `<div class="modal-header"><h2 id="modalTitle">${title}</h2><button class="form-close" data-modal-close aria-label="Close">${ICONS.close}</button></div>`;}
 function categoryRow(c,selected,names=[]){
@@ -279,10 +283,10 @@ function validatedShare(raw){
   return {title:raw.title.trim(),year,rating,available:raw.available,availabilityDetails:raw.availabilityDetails,
     synopsis:raw.synopsis, categories};
 }
-function duplicateMovie(data){
+function duplicateMovie(data, destination=state){
   // Match exact release years first. Allow a missing year on either side for
   // older watchlists whose original movies did not have years filled in.
-  const sameTitle=state.movies.filter(m=>normTitle(m.title)===normTitle(data.title));
+  const sameTitle=destination.movies.filter(m=>normTitle(m.title)===normTitle(data.title));
   const exact=sameTitle.find(m=>m.year===data.year);
   if(exact)return exact;
   const yearMissing=sameTitle.filter(m=>m.year===null||data.year===null);
@@ -359,17 +363,221 @@ function importFilm(data){
   // a newly included movie is appended at the end of that category ranking.
   updateAndRender();renderCategoryOptions();closeModal();toast(existing?'Shared movie information updated.':'Shared movie added.');
 }
-function importFromLink(raw){
+// Bulk sharing: UTF-8 JSON + gzip + base64url. Single-film V1 links remain unchanged.
+const MAX_BULK_FILMS = 150;
+const MAX_BULK_LINK_CHARS = 14000;
+const MAX_BULK_BYTES = 300000;
+function supportsBulkCodec(){return typeof CompressionStream==='function'&&typeof DecompressionStream==='function';}
+function utf8Base64Url(bytes){
+  let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+  return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+function bytesFromBase64Url(code){
+  if(!/^[A-Za-z0-9_-]+$/.test(code)||code.length>MAX_BULK_LINK_CHARS)throw Error('Invalid or oversized shared update link.');
+  let binary;try{binary=atob(code.replace(/-/g,'+').replace(/_/g,'/'));}catch(e){throw Error('Invalid compressed share link.');}
+  return Uint8Array.from(binary,c=>c.charCodeAt(0));
+}
+async function gzipEncode(text){
+  if(!supportsBulkCodec())throw Error('Compressed sharing requires an updated Chrome or Android browser. Use JSON file sharing instead.');
+  const zipped=await new Response(new Blob([new TextEncoder().encode(text)]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+  return utf8Base64Url(new Uint8Array(zipped));
+}
+async function gzipDecode(code){
+  if(!supportsBulkCodec())throw Error('This browser cannot open compressed links. Use Chrome on Android, or import the JSON file.');
+  const stream=new Blob([bytesFromBase64Url(code)]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const reader=stream.getReader();const chunks=[];let length=0;
+  try{
+    while(true){const {done,value}=await reader.read();if(done)break;length+=value.length;
+      if(length>MAX_BULK_BYTES){await reader.cancel().catch(()=>{});throw Error('Shared update data is too large.');}chunks.push(value);}
+  }catch(e){if(e.message?.includes('too large'))throw e;throw Error('Could not decompress this update link.');}
+  const bytes=new Uint8Array(length);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
+  return new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+}
+function validateBulkSnapshot(raw){
+  if(!raw||typeof raw!=='object'||raw.v!==2||typeof raw.at!=='string'||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(raw.at)||Number.isNaN(Date.parse(raw.at))||
+      !Array.isArray(raw.movies)||raw.movies.length<1||raw.movies.length>MAX_BULK_FILMS)
+    throw Error('Invalid shared watchlist snapshot.');
+  const movies=raw.movies.map(validatedShare);const seen=[];
+  for(const m of movies){
+    if(seen.some(prev=>normTitle(prev.title)===normTitle(m.title)&&(prev.year===m.year||prev.year===null||m.year===null)))
+      throw Error('This snapshot contains duplicate movie entries.');
+    seen.push(m);
+  }
+  return {v:2,at:raw.at,movies};
+}
+function buildBulkSnapshot(ids){
+  if(!Array.isArray(ids)||ids.length<1||ids.length>MAX_BULK_FILMS||new Set(ids).size!==ids.length)
+    throw Error('Select between 1 and '+MAX_BULK_FILMS+' movies to share.');
+  const movies=ids.map(id=>findMovie(id));if(movies.some(m=>!m))throw Error('A selected movie was not found.');
+  return {v:2,at:new Date().toISOString(),movies:movies.map(packShare)};
+}
+function bulkDownload(snapshot){
+  const json=JSON.stringify(snapshot,null,2),blob=new Blob([json],{type:'application/json'}),url=URL.createObjectURL(blob);
+  const link=document.createElement('a');link.href=url;link.download=`oscar-watchlist-updates-${snapshot.at.slice(0,10)}.json`;
+  document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
+  toast('Movie update JSON file downloaded.');
+}
+function bulkMovieFile(snapshot){return new File([JSON.stringify(snapshot,null,2)],`oscar-watchlist-updates-${snapshot.at.slice(0,10)}.json`,{type:'application/json'});}
+function openBulkShare(){
+  const movies=state.rankings.all.map(id=>findMovie(id)).filter(Boolean);
+  showModal(`${modalHead('Share <em>Updates</em>')}
+    <p class="bulk-intro">Send your latest movie information in one link. Recipients review changes before applying them. Their watched statuses and rankings stay personal.</p>
+    <div class="bulk-modes" role="radiogroup" aria-label="What to share">
+      <label class="bulk-mode"><input type="radio" name="bulkMode" value="all" checked><span><strong>All movie information</strong><small>${movies.length} movies · Best for bringing another phone up to date</small></span></label>
+      <label class="bulk-mode"><input type="radio" name="bulkMode" value="selected"><span><strong>Selected movies</strong><small>Choose only the movies you've updated</small></span></label>
+    </div>
+    <div id="bulkPicker" hidden>
+      <div class="bulk-picker-bar"><strong id="bulkSelectCount">0 selected</strong><div><button class="text-button" id="bulkSelectAll">Select all</button><span> · </span><button class="text-button" id="bulkClearAll">Clear</button></div></div>
+      <div class="bulk-picker">${movies.map(m=>`<label class="bulk-pick"><input type="checkbox" data-bulk-movie="${esc(m.id)}"><span>${esc(m.title)}</span>${m.year?`<small>${m.year}</small>`:''}</label>`).join('')}</div>
+    </div>
+    <p class="backup-info">Only movie metadata is shared. No watched status, personal ranking, or backup data is included.</p>
+    <div class="modal-actions"><button class="secondary-btn" data-modal-close>Cancel</button><button class="primary-btn" id="generateBulkShare">Create Share Link</button></div>`);
+}
+function syncBulkShareSelection(){
+  const mode=$modal.querySelector('input[name="bulkMode"]:checked')?.value||'all';
+  const picker=el('bulkPicker');if(picker)picker.hidden=mode!=='selected';
+  const count=$modal.querySelectorAll('[data-bulk-movie]:checked').length;
+  if(el('bulkSelectCount'))el('bulkSelectCount').textContent=`${count} selected`;
+  const btn=el('generateBulkShare');if(btn)btn.disabled=mode==='selected'&&!count;
+}
+async function prepareBulkShare(){
+  const mode=$modal.querySelector('input[name="bulkMode"]:checked')?.value||'all';
+  const ids=mode==='all'?state.rankings.all.slice():Array.from($modal.querySelectorAll('[data-bulk-movie]:checked'),x=>x.dataset.bulkMovie);
+  if(!ids.length){toast('Select at least one movie.');return;}
+  const btn=el('generateBulkShare');if(btn){btn.disabled=true;btn.textContent='Preparing…';}
+  try{
+    const snapshot=buildBulkSnapshot(ids);
+    let url=null,linkWarning=null;
+    try{
+      const code=await gzipEncode(JSON.stringify(snapshot));
+      const candidate=location.href.split('#')[0]+'#batch='+code;
+      if(candidate.length<=MAX_BULK_LINK_CHARS)url=candidate;
+      else linkWarning='The compressed link is too long. Share the JSON file instead.';
+    }catch(e){linkWarning=e.message||'Compressed links are unavailable on this browser.';}
+    readyBulkShare={url,snapshot,linkWarning};
+    showBulkShareReady();
+  }catch(e){toast(e.message||'Could not prepare movie updates.');if(btn){btn.disabled=false;btn.textContent='Create Share Link';}}
+}
+function showBulkShareReady(){
+  if(!readyBulkShare)return;
+  const {url,snapshot,linkWarning}=readyBulkShare;
+  showModal(`${modalHead('Updates <em>Ready</em>')}
+    <div class="bulk-summary"><strong>${snapshot.movies.length} movies</strong><span>${url?url.length.toLocaleString()+' URL characters · GZIP-compressed':'JSON file sharing available'}</span></div>
+    <p class="backup-info">Send this snapshot to other Oscar Watchlist users. The recipient needs Version 4 or newer. They can review and approve all changes together.</p>
+    ${linkWarning?`<div class="notice">${esc(linkWarning)} Use the JSON-file option below.</div>`:''}
+    ${url&&url.length>2500?'<div class="notice">Long links can be truncated by some messaging apps. If the link does not open correctly, share the JSON file instead.</div>':''}
+    ${url?`<textarea class="form-input bulk-url" id="bulkShareURL" readonly rows="4" aria-label="Compressed watchlist link">${esc(url)}</textarea>`:''}
+    <div class="bulk-share-actions">${url?'<button class="primary-btn" id="shareBulkNative">Share Link</button><button class="secondary-btn" id="copyBulkLink">Copy Link</button>':''}<button class="${url?'secondary-btn':'primary-btn'}" id="shareBulkFile">Share JSON File</button></div>
+    <div class="modal-actions"><button class="secondary-btn" data-modal-close>Done</button></div>`);
+}
+async function nativeShareBulk(){
+  if(!readyBulkShare)return;
+  const {url,snapshot}=readyBulkShare;
+  if(navigator.share){try{await navigator.share({title:'Oscar Watchlist Updates',text:`Movie-information update (${snapshot.movies.length} movies)`,url});return;}
+    catch(e){if(e.name==='AbortError')return;}}
+  if(await copyText(url))toast('Update link copied. Paste it into a text message.');else toast('Select the link to copy it manually.');
+}
+async function shareBulkFile(){
+  if(!readyBulkShare)return;
+  const file=bulkMovieFile(readyBulkShare.snapshot);
+  if(navigator.share&&navigator.canShare?.({files:[file]})){
+    try{await navigator.share({title:'Oscar Watchlist Updates',files:[file]});return;}catch(e){if(e.name==='AbortError')return;}}
+  bulkDownload(readyBulkShare.snapshot);
+}
+function matchingMovieConflict(data, destination=state){
+  const sameTitle=destination.movies.filter(m=>normTitle(m.title)===normTitle(data.title));
+  return !duplicateMovie(data,destination)&&sameTitle.some(m=>m.year===null||data.year===null);
+}
+function planBulkImport(snapshot){
+  const updates=[], additions=[], unchanged=[], conflicts=[];
+  snapshot.movies.forEach((data,index)=>{
+    if(matchingMovieConflict(data)){conflicts.push({data,index});return;}
+    const current=duplicateMovie(data);
+    if(!current){additions.push({data,index});return;}
+    const changes=movieImportChanges(current,data);
+    if(changes.length)updates.push({data,index,changes});else unchanged.push({data,index});
+  });
+  return {updates,additions,unchanged,conflicts};
+}
+function renderBulkCandidate(item,kind){
+  return `<div class="bulk-candidate">
+    <label class="bulk-candidate-header"><input type="checkbox" data-bulk-apply="${item.index}" checked><span><strong>${esc(item.data.title)}</strong><small>${kind==='update'?`${item.changes.length} field${item.changes.length===1?'':'s'} changed`:'New movie'}</small></span><span class="bulk-type ${kind}">${kind==='update'?'UPDATE':'ADD'}</span></label>
+    ${kind==='update'?`<details class="bulk-details"><summary>View changes</summary>${item.changes.map(ch=>`<div class="import-change"><div class="import-change-name">${esc(ch.label)}</div><div class="import-before">Current: ${esc(ch.before)}</div><div class="import-after">Incoming: ${esc(ch.after)}</div></div>`).join('')}</details>`:''}
+  </div>`;
+}
+function updateBulkApplyCount(){
+  const count=$modal.querySelectorAll('[data-bulk-apply]:checked').length,button=el('applyBulkChanges');
+  if(button){button.disabled=!count;button.textContent=`Apply ${count} ${count===1?'Change':'Changes'}`;}
+}
+function openBulkImportPreview(snapshot){
+  const plan=planBulkImport(snapshot);
+  const ageWarning=state.lastBulkAppliedAt&&Date.parse(snapshot.at)<Date.parse(state.lastBulkAppliedAt);
+  pendingBulkImport={snapshot,plan};
+  const date=new Date(snapshot.at).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'});
+  showModal(`${modalHead('Review <em>Updates</em>')}
+    <p class="backup-info">Snapshot created ${esc(date)} · ${snapshot.movies.length} movies shared</p>
+    <div class="bulk-import-metrics"><div><strong>${plan.updates.length}</strong><span>Updates</span></div><div><strong>${plan.additions.length}</strong><span>New movies</span></div><div><strong>${plan.unchanged.length}</strong><span>Current</span></div></div>
+    ${ageWarning?'<div class="notice"><strong>Older snapshot:</strong> This link predates the last bulk update accepted on this phone. Review it carefully—it could reverse newer movie information.</div>':''}
+    ${plan.conflicts.length?`<div class="notice"><strong>${plan.conflicts.length} ambiguous match${plan.conflicts.length===1?'':'es'} skipped.</strong> ${esc(plan.conflicts.map(x=>x.data.title).join(', '))}. Review the release years on this phone before syncing these titles.</div>`:''}
+    ${plan.updates.length?`<h3 class="bulk-section-title">Updates (${plan.updates.length})</h3><div class="bulk-review-list">${plan.updates.map(x=>renderBulkCandidate(x,'update')).join('')}</div>`:''}
+    ${plan.additions.length?`<h3 class="bulk-section-title">New movies (${plan.additions.length})</h3><div class="bulk-review-list">${plan.additions.map(x=>renderBulkCandidate(x,'new')).join('')}</div>`:''}
+    ${plan.unchanged.length?`<details class="bulk-unchanged"><summary>${plan.unchanged.length} already up to date</summary><p>${esc(plan.unchanged.map(x=>x.data.title).join(' · '))}</p></details>`:''}
+    ${!plan.updates.length&&!plan.additions.length?'<div class="notice">No new movie information needs to be applied.</div>':''}
+    <p class="bulk-preserve">✓ Your watched statuses, personal rankings, and other local movies will be preserved. Movies missing from this snapshot will not be deleted.</p>
+    <div class="modal-actions"><button class="secondary-btn" data-modal-close>Cancel</button><button class="primary-btn" id="applyBulkChanges" ${!plan.updates.length&&!plan.additions.length?'disabled':''}>Apply ${plan.updates.length+plan.additions.length} Changes</button></div>`);
+}
+function applySharedInfoToDraft(draft,data){
+  const match=duplicateMovie(data,draft);
+  const nominations=shareNominations(data);
+  for(const c of data.categories){if(!draft.categories.some(x=>x.id===c.id))draft.categories.push({id:c.id,label:c.label,people:c.people});}
+  if(match){const ix=draft.movies.indexOf(match);draft.movies[ix]={...match,title:data.title,year:data.year,rating:data.rating,available:data.available,
+    availabilityDetails:data.availabilityDetails,synopsis:data.synopsis===undefined?match.synopsis:data.synopsis,nominations};}
+  else draft.movies.push({id:makeId(),title:data.title,year:data.year,rating:data.rating,available:data.available,
+    availabilityDetails:data.availabilityDetails,watched:false,synopsis:data.synopsis??'',nominations});
+}
+function applyBulkImport(){
+  if(!pendingBulkImport)return;
+  const chosen=new Set(Array.from($modal.querySelectorAll('[data-bulk-apply]:checked'),el=>Number(el.dataset.bulkApply)));
+  if(!chosen.size){toast('Choose at least one change.');return;}
+  const {snapshot,plan}=pendingBulkImport;
+  const safe=new Set([...plan.updates,...plan.additions].map(x=>x.index));
+  const draft=clone(state);let changes=0;
+  for(const index of chosen){
+    if(!safe.has(index))continue;
+    const data=snapshot.movies[index];if(matchingMovieConflict(data,draft))continue;
+    applySharedInfoToDraft(draft,data);changes++;
+  }
+  if(!changes){toast('No updates were selected.');return;}
+  repairRankings(draft);
+  if(!draft.lastBulkAppliedAt||Date.parse(snapshot.at)>Date.parse(draft.lastBulkAppliedAt))draft.lastBulkAppliedAt=snapshot.at;
+  const previous=state;state=draft;
+  if(!save()){state=previous;return;}
+  renderCategoryOptions();render();closeModal();toast(`Applied ${changes} movie ${changes===1?'change':'changes'}.`);
+}
+async function importSharedBatch(code){
+  try{const json=await gzipDecode(code);const snapshot=validateBulkSnapshot(JSON.parse(json));openBulkImportPreview(snapshot);}
+  catch(e){toast(e.message||'Could not open shared updates.');}
+}
+async function handleBulkJSONFile(file){
+  if(!file)return;
+  if(file.size>MAX_BULK_BYTES){toast('Shared snapshot file is too large.');return;}
+  try{const snapshot=validateBulkSnapshot(JSON.parse(await file.text()));openBulkImportPreview(snapshot);}
+  catch(e){toast(e.message||'Invalid shared snapshot file.');}
+}
+
+async function importFromLink(raw){
   try{
     const input=String(raw).trim();let hash='';
     if(input.startsWith('#'))hash=input;
     else {const url=new URL(input,location.href);hash=url.hash;}
-    if(!hash.startsWith('#film='))throw Error('No shared movie data was found.');
-    openImportPreview(validatedShare(decodePayload(hash.slice(6))));
-  }catch(e){toast(e.message||'Could not read movie link.');}
+    if(hash.startsWith('#film=')){openImportPreview(validatedShare(decodePayload(hash.slice(6))));return;}
+    if(hash.startsWith('#batch=')){await importSharedBatch(hash.slice(7));return;}
+    throw Error('No shared movie data was found.');
+  }catch(e){toast(e.message||'Could not read shared movie link.');}
 }
 function scanIncomingLink(){
-  if(location.hash.startsWith('#film=')){
+  if(location.hash.startsWith('#film=')||location.hash.startsWith('#batch=')){
     const fragment=location.hash;
     history.replaceState(null,'',location.pathname+location.search);
     importFromLink(fragment);
@@ -385,9 +593,9 @@ function openSettings(){
   showModal(`${modalHead('Watchlist <em>Settings</em>')}
     <div class="settings-section"><h3>Card appearance</h3><p>Show a short synopsis on cards when a description has been entered for a movie.</p><label class="setting-toggle"><input id="showSynopsisToggle" type="checkbox" ${state.preferences.showSynopsis?'checked':''}><span>Display movie synopses</span></label></div>
     <div class="settings-section"><h3>Backup & restore</h3><p>Everything is stored only in this device’s browser storage. Export a JSON backup occasionally, especially before changing phones or clearing browser data.</p><div class="settings-buttons"><button class="primary-btn" id="exportBackup">Export JSON</button><button class="secondary-btn" id="importBackupBtn">Import JSON</button></div></div>
-    <div class="settings-section"><h3>Import shared movie</h3><p>Use this if a text-message movie link opens in a different browser or needs to be pasted manually.</p><textarea id="pasteFilmURL" class="form-input" rows="2" placeholder="Paste the shared movie link here" aria-label="Shared movie link"></textarea><div class="settings-buttons" style="margin-top:9px"><button class="secondary-btn" id="importPasteBtn">Preview Movie</button></div></div>
+    <div class="settings-section"><h3>Import shared movie or snapshot</h3><p>If a shared link opened in a different browser, paste it here. You can also import a shared movie-information JSON file.</p><textarea id="pasteFilmURL" class="form-input" rows="2" placeholder="Paste the shared movie link here" aria-label="Shared movie link"></textarea><div class="settings-buttons" style="margin-top:9px"><button class="secondary-btn" id="importPasteBtn">Preview Shared Data</button><button class="secondary-btn" id="importBulkFileBtn">Import Updates JSON</button></div></div>
     <div class="settings-section"><h3>Install & offline access</h3><p>Open this app using Chrome on Android, then select <strong>Add to Home screen</strong> or <strong>Install app</strong>. Once opened online, its files are cached for offline use. Each phone keeps separate data.</p><div class="settings-buttons" id="installContainer">${beforeInstall?'<button class="secondary-btn" id="installBtn">Install App</button>':''}</div></div>
-    <div class="backup-info">Version 3 · No accounts · No cloud sync · Updates via shared links</div>`);
+    <div class="backup-info">Version 4 · Local data only · Manual sharing · No cloud sync</div>`);
 }
 function handleBackupFile(file){
   if(!file)return;
@@ -464,6 +672,7 @@ function dragEnd(e,canceled=false){
 el('categorySelect').addEventListener('change',e=>{state.preferences.category=e.target.value;save();render();});
 el('filters').addEventListener('click',e=>{const btn=e.target.closest('[data-filter]');if(!btn)return;state.preferences.filter=btn.dataset.filter;save();render();});
 el('addMovieBtn').addEventListener('click',()=>editMovie());
+el('shareUpdatesBtn').addEventListener('click',openBulkShare);
 el('settingsBtn').addEventListener('click',openSettings);
 $list.addEventListener('change',e=>{const box=e.target.closest('[data-watched]');if(box)setWatched(box.dataset.watched,box.checked);});
 $list.addEventListener('click',e=>{const btn=e.target.closest('[data-action]');if(!btn)return;const id=btn.dataset.id,m=findMovie(id);if(!m)return;
@@ -480,6 +689,13 @@ $overlay.addEventListener('click',e=>{
   if(e.target.id==='deleteMovieBtn'){deleteMovie(e.target.dataset.id);return;}
   if(e.target.id==='exportBackup'){backupJSON();return;}
   if(e.target.id==='importBackupBtn'){el('backupFile').click();return;}
+  if(e.target.id==='generateBulkShare'){prepareBulkShare();return;}
+  if(e.target.id==='shareBulkNative'){nativeShareBulk();return;}
+  if(e.target.id==='copyBulkLink'){if(readyBulkShare)copyText(readyBulkShare.url).then(ok=>toast(ok?'Update link copied.':'Select link to copy manually.'));return;}
+  if(e.target.id==='shareBulkFile'){shareBulkFile();return;}
+  if(e.target.id==='bulkSelectAll'||e.target.id==='bulkClearAll'){$modal.querySelectorAll('[data-bulk-movie]').forEach(b=>b.checked=e.target.id==='bulkSelectAll');syncBulkShareSelection();return;}
+  if(e.target.id==='applyBulkChanges'){applyBulkImport();return;}
+  if(e.target.id==='importBulkFileBtn'){el('bulkImportFile').click();return;}
   if(e.target.id==='importPasteBtn'){const input=el('pasteFilmURL');const url=input?.value.trim();if(url)importFromLink(url);else toast('Paste a shared movie URL first.');return;}
   if(e.target.id==='confirmFilmImport'){const data=pendingFilmImport;if(data)importFilm(data);return;}
   if(e.target.id==='confirmBackup'&&pendingBackup){state=pendingBackup;renderCategoryOptions();updateAndRender();closeModal();toast('JSON backup restored.');return;}
@@ -488,10 +704,13 @@ $overlay.addEventListener('click',e=>{
 });
 $overlay.addEventListener('change',e=>{
   const cat=e.target.closest('[data-category-check]');if(cat){const row=cat.closest('.category-edit-row');row.classList.toggle('selected',cat.checked);return;}
+  if(e.target.matches('[data-bulk-movie], input[name="bulkMode"]')){syncBulkShareSelection();return;}
+  if(e.target.matches('[data-bulk-apply]')){updateBulkApplyCount();return;}
   if(e.target.id==='showSynopsisToggle'){state.preferences.showSynopsis=e.target.checked;save();render();}
 });
 $overlay.addEventListener('submit',e=>{if(e.target.id==='movieForm'){e.preventDefault();saveMovieForm(e.target);}});
 el('backupFile').addEventListener('change',e=>{handleBackupFile(e.target.files?.[0]);e.target.value='';});
+el('bulkImportFile').addEventListener('change',e=>{handleBulkJSONFile(e.target.files?.[0]);e.target.value='';});
 window.addEventListener('hashchange',scanIncomingLink);
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();beforeInstall=e;});
 if('serviceWorker'in navigator&&location.protocol!=='file:')window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
